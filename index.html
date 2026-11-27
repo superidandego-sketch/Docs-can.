@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1b1420">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg">
+<title>Mirrorline</title>
+<style>
+  :root{--bg:#1b1420;--card:#2a2030;--ink:#f6eef3;--mute:#b9a9b4;--accent:#e58fb0;--ok:#8fd9b0;--warn:#f0c27a}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+       padding:env(safe-area-inset-top) 16px calc(env(safe-area-inset-bottom) + 24px)}
+  h1{font-size:22px;margin:18px 0 2px;font-weight:650}
+  .sub{color:var(--mute);font-size:14px;margin-bottom:14px}
+  .stage{position:relative;width:100%;max-width:480px;margin:0 auto;aspect-ratio:3/4;background:#000;border-radius:20px;overflow:hidden}
+  .stage video,.stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+  #preview{width:100%;height:auto;border-radius:12px;display:block;background:#000}
+  .seg{margin:0;padding:10px;max-width:none}
+  .segs{display:flex;gap:8px;margin-top:10px}
+  .hrow{display:flex;justify-content:space-between;font-size:14px;padding:6px 0;border-top:1px solid #3d3042}
+  .hint{position:absolute;left:0;right:0;bottom:12px;text-align:center;font-size:14px;padding:0 16px;text-shadow:0 1px 4px #000}
+  button{font:inherit;border:0;border-radius:14px;padding:14px 20px;background:var(--accent);color:#2b1220;font-weight:650;width:100%;max-width:480px;display:block;margin:14px auto 0}
+  button.ghost{background:transparent;color:var(--ink);border:1px solid #5a4a58}
+  button:disabled{opacity:.5}
+  .panel{max-width:480px;margin:18px auto 0}
+  .card{background:var(--card);border-radius:16px;padding:16px;margin-bottom:12px}
+  .score{display:flex;align-items:center;gap:16px}
+  .ring{width:84px;height:84px;border-radius:50%;display:grid;place-items:center;font-size:26px;font-weight:700;flex:none}
+  .row{margin:10px 0}
+  .row .top{display:flex;justify-content:space-between;font-size:14px;margin-bottom:5px}
+  .bar{height:7px;border-radius:4px;background:#3d3042;overflow:hidden}
+  .bar i{display:block;height:100%;border-radius:4px}
+  .tip h3{margin:0 0 6px;font-size:15px}
+  .tip p{margin:0;color:#e3d6df;font-size:14px;line-height:1.45}
+  .note{color:var(--mute);font-size:12.5px;line-height:1.45}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+<h1>Mirrorline</h1>
+<div class="sub">Face-symmetry analysis with makeup balancing tips. Runs on your phone; photos never leave it.</div>
+
+<div class="stage">
+  <video id="video" playsinline muted></video>
+  <canvas id="overlay"></canvas>
+  <div class="hint" id="hint">Tap “Start camera”</div>
+</div>
+<button id="start">Start camera</button>
+<button id="analyse" class="hidden" disabled>Analyse my face</button>
+
+<div class="panel hidden" id="results">
+  <div class="card score">
+    <div class="ring" id="ring"></div>
+    <div><div style="font-weight:650">Overall symmetry</div>
+    <div class="note">Every face is asymmetric. A little is completely normal and part of what makes a face yours.</div></div>
+  </div>
+  <div class="card" id="bars"></div>
+  <div class="card">
+    <div style="font-weight:650;margin-bottom:8px">Preview of the tips</div>
+    <canvas id="preview"></canvas>
+    <div class="segs"><button class="ghost seg" id="bBefore">Before</button><button class="seg" id="bAfter">After</button></div>
+    <p class="note" style="margin:10px 0 0">A simplified illustration of where each tip applies, not an exact makeup simulation.</p>
+  </div>
+  <div id="tips"></div>
+  <div class="card" id="history"></div>
+  <button class="ghost" id="again">Scan again</button>
+  <p class="note" style="margin-top:14px">Tips are cosmetic suggestions to optically balance features, not medical or beauty judgments. “Left” and “right” mean <b>your</b> left and right.</p>
+</div>
+
+<script type="module">
+import {FaceLandmarker, FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $ = id => document.getElementById(id);
+const video = $("video"), overlay = $("overlay"), ctx = overlay.getContext("2d");
+let landmarker, running = false, collecting = null, lastLm = null, lastM = null, snap = null;
+
+if("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(()=>{});
+
+// ---- setup guidance: distance, centring, brightness, evenness of light ----
+const sm = document.createElement("canvas"); sm.width = 32; sm.height = 32;
+const sctx = sm.getContext("2d", {willReadFrequently:true});
+let fr = 0, light = {mean:128, diff:0};
+function guidance(lm){
+  const w = Math.abs(lm[454].x - lm[234].x);
+  if(w < 0.38) return "Move a little closer";
+  if(w > 0.75) return "Move a little further back";
+  const cx = (lm[454].x + lm[234].x)/2, cy = (lm[10].y + lm[152].y)/2;
+  if(Math.abs(cx-0.5) > 0.12 || Math.abs(cy-0.5) > 0.15) return "Centre your face in the frame";
+  if(fr++ % 8 === 0){
+    const W = video.videoWidth, H = video.videoHeight;
+    const x0 = Math.min(lm[234].x, lm[454].x)*W, y0 = lm[10].y*H;
+    sctx.drawImage(video, x0, y0, w*W, (lm[152].y - lm[10].y)*H, 0, 0, 32, 32);
+    const d = sctx.getImageData(0,0,32,32).data; let L=0, R=0, n=0;
+    for(let y=0;y<32;y++) for(let x=0;x<32;x++){
+      const i=(y*32+x)*4, lum=0.299*d[i]+0.587*d[i+1]+0.114*d[i+2];
+      if(x<16) L+=lum; else R+=lum; n++;
+    }
+    L/=n/2; R/=n/2; light = {mean:(L+R)/2, diff:Math.abs(L-R)};
+  }
+  if(light.mean < 70) return "Too dark: face a window or lamp";
+  if(light.mean > 205) return "Too bright: avoid direct glare";
+  if(light.diff > 22) return "Light is uneven: face the light so both sides match";
+  return null;
+}
+
+async function init(){
+  $("hint").textContent = "Loading face model…";
+  const fileset = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  landmarker = await FaceLandmarker.createFromOptions(fileset, {
+    baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task", delegate:"GPU"},
+    runningMode:"VIDEO", numFaces:1
+  });
+}
+
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:"user", width:{ideal:1280}, height:{ideal:960}}, audio:false});
+    video.srcObject = stream; await video.play();
+    await init();
+    overlay.width = video.videoWidth; overlay.height = video.videoHeight;
+    $("start").classList.add("hidden");
+    $("analyse").classList.remove("hidden"); $("analyse").disabled = false;
+    running = true; loop();
+  }catch(e){
+    $("hint").textContent = "Camera unavailable: " + e.message + " (needs https and camera permission)";
+    $("start").disabled = false;
+  }
+};
+
+let lastT = -1;
+function loop(){
+  if(!running) return;
+  if(video.currentTime !== lastT){
+    lastT = video.currentTime;
+    const res = landmarker.detectForVideo(video, performance.now());
+    ctx.clearRect(0,0,overlay.width,overlay.height);
+    if(res.faceLandmarks.length){
+      const lm = res.faceLandmarks[0];
+      drawGuide(lm);
+      lastLm = lm;
+      const g = guidance(lm);
+      const m = g ? {problem:g} : measure(lm);
+      if(m.problem){ $("hint").textContent = m.problem; }
+      else if(!collecting) $("hint").textContent = "Looking good — hold still and tap Analyse";
+      if(collecting && !m.problem){
+        collecting.push(m);
+        $("hint").textContent = `Analysing… ${collecting.length}/20`;
+        if(collecting.length >= 20){ const frames = collecting; collecting = null; finish(frames); }
+      }
+    } else { $("hint").textContent = "No face found — move into the frame"; }
+  }
+  requestAnimationFrame(loop);
+}
+
+function drawGuide(lm){
+  const W = overlay.width, H = overlay.height;
+  const p = i => [lm[i].x*W, lm[i].y*H];
+  const [tx,ty] = p(10), [bx,by] = p(152);
+  ctx.strokeStyle = "rgba(229,143,176,.9)"; ctx.lineWidth = 2; ctx.setLineDash([8,6]);
+  ctx.beginPath(); ctx.moveTo(tx,ty); ctx.lineTo(bx,by); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle = "rgba(255,255,255,.85)";
+  for(const [a,b] of ALL_PAIRS){ for(const i of [a,b]){ const [x,y]=p(i); ctx.beginPath(); ctx.arc(x,y,2.5,0,7); ctx.fill(); } }
+}
+
+// Landmark pairs: [user's RIGHT side (image-left), user's LEFT side]
+const REGIONS = {
+  brows:{label:"Eyebrows", pairs:[[105,334],[70,300],[46,276]]},
+  eyes: {label:"Eyes",     pairs:[[33,263],[133,362],[159,386],[145,374]]},
+  nose: {label:"Nose",     pairs:[[129,358],[49,279]]},
+  mouth:{label:"Lips",     pairs:[[61,291],[40,270]]},
+  face: {label:"Cheeks & jaw", pairs:[[234,454],[116,345],[172,397],[58,288]]}
+};
+const ALL_PAIRS = Object.values(REGIONS).flatMap(r=>r.pairs);
+
+function measure(lm){
+  const W = video.videoWidth, H = video.videoHeight;
+  let P = lm.map(l => ({x:l.x*W, y:l.y*H}));
+  // roll correction: rotate so forehead→chin axis is vertical
+  const top = P[10], bot = P[152];
+  const ang = Math.atan2(bot.x-top.x, bot.y-top.y);
+  const c = Math.cos(ang), s = Math.sin(ang);
+  P = P.map(q => ({x: q.x*c - q.y*s, y: q.x*s + q.y*c}));
+  const midX = [10,168,6,1,152].reduce((a,i)=>a+P[i].x,0)/5;
+  const faceW = Math.abs(P[454].x - P[234].x), faceH = Math.abs(P[152].y - P[10].y);
+  const yaw = ((P[1].x - P[234].x) - (P[454].x - P[1].x)) / faceW;
+  if(Math.abs(ang) > 0.35) return {problem:"Straighten your head — tilt is too large"};
+  if(Math.abs(yaw) > 0.10) return {problem:"Face the camera straight on"};
+  const out = {};
+  for(const [k,r] of Object.entries(REGIONS)){
+    let hs=0, vs=0;
+    for(const [a,b] of r.pairs){
+      const dR = midX - P[a].x, dL = P[b].x - midX;      // distance from midline
+      hs += (dL - dR)/faceW;                              // + : left side wider/farther out
+      vs += (P[b].y - P[a].y)/faceH;                      // + : left side lower
+    }
+    out[k] = {h:hs/r.pairs.length, v:vs/r.pairs.length};
+  }
+  // eye openness + mouth centre offset
+  const eR = Math.hypot(P[159].x-P[145].x, P[159].y-P[145].y), eL = Math.hypot(P[386].x-P[374].x, P[386].y-P[374].y);
+  out.open = (eL - eR)/((eL+eR)/2);                       // + : left eye more open
+  out.mouthShift = ((P[61].x+P[291].x)/2 - midX)/faceW;   // + : mouth drifts to user's left
+  return out;
+}
+
+function avg(frames){
+  const o = {};
+  for(const k of Object.keys(REGIONS)) o[k] = {h:mean(frames.map(f=>f[k].h)), v:mean(frames.map(f=>f[k].v))};
+  o.open = mean(frames.map(f=>f.open)); o.mouthShift = mean(frames.map(f=>f.mouthShift));
+  return o;
+}
+const mean = a => a.reduce((x,y)=>x+y,0)/a.length;
+
+$("analyse").onclick = () => { collecting = []; $("analyse").disabled = true; $("results").classList.add("hidden"); };
+$("again").onclick = () => { $("results").classList.add("hidden"); $("analyse").disabled = false; window.scrollTo({top:0,behavior:"smooth"}); };
+
+function score(r){ const m = Math.hypot(r.h, r.v); return Math.max(35, Math.min(100, Math.round(100 - m*550))); }
+const side = x => x > 0 ? "left" : "right";
+const other = x => x > 0 ? "right" : "left";
+const col = s => s>=85 ? "var(--ok)" : s>=70 ? "var(--warn)" : "var(--accent)";
+
+function finish(frames){
+  const m = avg(frames);
+  const sc = {}; for(const k of Object.keys(REGIONS)) sc[k] = score(m[k]);
+  const overall = Math.round(mean(Object.values(sc)));
+  $("ring").textContent = overall;
+  $("ring").style.background = `conic-gradient(${col(overall)} ${overall*3.6}deg,#3d3042 0)`;
+  $("ring").style.boxShadow = "inset 0 0 0 9px var(--card)";
+  $("bars").innerHTML = Object.entries(REGIONS).map(([k,r]) =>
+    `<div class="row"><div class="top"><span>${r.label}</span><span>${sc[k]}</span></div><div class="bar"><i style="width:${sc[k]}%;background:${col(sc[k])}"></i></div></div>`).join("");
+  lastM = m;
+  snap = document.createElement("canvas"); snap.width = video.videoWidth; snap.height = video.videoHeight;
+  snap.getContext("2d").drawImage(video, 0, 0);
+  drawPreview(true);
+  saveH({t:Date.now(), overall, scores:sc});
+  renderH();
+  const tips = buildTips(m, sc);
+  $("tips").innerHTML = tips.map(t=>`<div class="card tip"><h3>${t[0]}</h3><p>${t[1]}</p></div>`).join("");
+  $("results").classList.remove("hidden");
+  $("hint").textContent = "Done — see your results below";
+  $("results").scrollIntoView({behavior:"smooth"});
+}
+
+// ---- before/after preview ----
+$("bBefore").onclick = () => drawPreview(false);
+$("bAfter").onclick = () => drawPreview(true);
+function drawPreview(after){
+  if(!snap) return;
+  const c = $("preview"), W = snap.width, H = snap.height; c.width = W; c.height = H;
+  const x = c.getContext("2d");
+  x.save(); x.translate(W,0); x.scale(-1,1);          // mirror like the camera view
+  x.drawImage(snap,0,0);
+  if(after) applyMakeup(x, lastLm, lastM, W, H);
+  x.restore();
+  $("bBefore").className = after ? "ghost seg" : "seg";
+  $("bAfter").className  = after ? "seg" : "ghost seg";
+}
+function applyMakeup(x, lm, m, W, H){
+  const P = i => ({x:lm[i].x*W, y:lm[i].y*H});
+  const fW = Math.abs(P(454).x - P(234).x), fH = Math.abs(P(152).y - P(10).y);
+  const blob = (i, r, rgb, a, dy=0) => {
+    const p = P(i), py = p.y + dy;
+    const g = x.createRadialGradient(p.x,py,0,p.x,py,r);
+    g.addColorStop(0,`rgba(${rgb},${a})`); g.addColorStop(1,`rgba(${rgb},0)`);
+    x.fillStyle = g; x.fillRect(p.x-r, py-r, 2*r, 2*r);
+  };
+  const pick = (s, pair) => pair[s === "left" ? 1 : 0];
+  if(Math.abs(m.brows.v) > 0.008){
+    const low = side(m.brows.v);
+    for(const pr of REGIONS.brows.pairs) blob(pick(low,pr), fW*.035, "80,50,40", .4, -fH*.012);
+  }
+  if(Math.abs(m.open) > 0.08 || Math.abs(m.eyes.v) > 0.008){
+    blob(pick(side(-m.open),[159,386]), fW*.05, "255,225,190", .4);
+    blob(pick(side(m.eyes.v),[33,263]), fW*.03, "30,15,15", .5, -fH*.006);
+  }
+  if(Math.abs(m.nose.h) > 0.006){
+    blob(pick(side(m.nose.h),[49,279]), fW*.04, "90,55,45", .3);
+    blob(6, fW*.035, "255,245,225", .35);
+  }
+  if(Math.abs(m.mouth.v) > 0.008) blob(pick(side(m.mouth.v),[61,291]), fW*.03, "185,35,75", .5, -fH*.008);
+  if(Math.abs(m.face.h) > 0.008){
+    const wide = side(m.face.h), narrow = other(m.face.h);
+    blob(pick(wide,[205,425]), fW*.10, "90,55,45", .30);
+    blob(pick(wide,[172,397]), fW*.07, "90,55,45", .25);
+    blob(pick(narrow,[50,280]), fW*.10, "235,100,135", .30);
+    blob(pick(narrow,[116,345]), fW*.06, "255,240,215", .30);
+  }
+}
+
+// ---- progress history (stored on this device only) ----
+const HKEY = "mirrorline_history";
+const loadH = () => { try{ return JSON.parse(localStorage.getItem(HKEY) || "[]"); }catch{ return []; } };
+function saveH(e){ try{ const h = loadH(); h.push(e); localStorage.setItem(HKEY, JSON.stringify(h.slice(-60))); }catch{} }
+function renderH(){
+  const el = $("history"), h = loadH(), last = h.slice(-12);
+  let html = `<div style="font-weight:650;margin-bottom:6px">Your progress</div>`;
+  if(last.length > 1){
+    const pts = last.map((e,i) => `${(i/(last.length-1))*280},${60-(e.overall-30)*60/70}`).join(" ");
+    html += `<svg viewBox="0 0 280 64" width="100%" style="display:block;margin-bottom:6px"><polyline points="${pts}" fill="none" stroke="#e58fb0" stroke-width="2.5" stroke-linejoin="round"/></svg>`;
+  }
+  html += last.slice(-5).reverse().map((e,i,a) => {
+    const prev = h[h.indexOf(last[last.length-1-i]) - 1];
+    const d = prev ? e.overall - prev.overall : null;
+    return `<div class="hrow"><span>${new Date(e.t).toLocaleDateString()} ${new Date(e.t).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}</span><span>${e.overall}${d===null?"":` (${d>0?"+":""}${d})`}</span></div>`;
+  }).join("");
+  html += `<p class="note" style="margin:10px 0 0">Scores shift with lighting and head angle, so compare scans taken in similar conditions. Saved on this device only.</p>
+           <button class="ghost seg" id="clearH" style="margin-top:10px;max-width:none">Delete history</button>`;
+  el.innerHTML = html;
+  $("clearH").onclick = () => { try{ localStorage.removeItem(HKEY); }catch{} renderH(); };
+}
+
+function buildTips(m, sc){
+  const t = [];
+  const small = 0.008;
+  // Brows
+  if(Math.abs(m.brows.v) > small){
+    const low = side(m.brows.v), high = other(m.brows.v);
+    t.push(["Eyebrows", `Your ${high} brow sits higher. Fill the ${low} brow's arch slightly upward with a fine pencil or powder, and keep the ${high} brow softer: brush it down and set with clear gel. Line up both brow starts with the sides of your nose and both peaks above the outer iris.`]);
+  } else t.push(["Eyebrows","Your brows are well balanced. Just mirror the same shape on both sides when you fill them in."]);
+  // Eyes
+  const smaller = side(-m.open), eyeDiff = Math.abs(m.open) > 0.08 || Math.abs(m.eyes.v) > small;
+  if(eyeDiff){
+    const lowEye = side(m.eyes.v);
+    t.push(["Eyes", `Your ${smaller} eye looks a little smaller and your ${lowEye} eye sits slightly lower. Curl the lashes and add an extra coat of mascara on the ${smaller} eye. Use a light shimmer on the centre of that lid, and apply liner slightly thicker and with a small upward flick on the ${lowEye} side to lift it. Keep the other eye's lid matte.`]);
+  } else t.push(["Eyes","Your eyes are very even. Apply liner and shadow identically on both sides."]);
+  // Nose
+  if(Math.abs(m.nose.h) > 0.006){
+    const wide = side(m.nose.h);
+    t.push(["Nose", `Your ${wide} side is a touch wider. Apply contour a little more strongly along the ${wide} side of the nose, blend well, and run a thin highlight straight down the centre of the bridge to read as a straight line.`]);
+  }
+  // Mouth
+  if(Math.abs(m.mouth.v) > small || Math.abs(m.mouthShift) > 0.008){
+    const low = side(m.mouth.v);
+    t.push(["Lips", `Your ${low} lip corner sits slightly lower. Line that corner just above its natural edge and blend, and keep the ${other(m.mouth.v)} corner on its natural line. Center the cupid's bow on your nose and philtrum, not on the lip edge, and finish with a dab of gloss in the middle.`]);
+  } else t.push(["Lips","Your lips are well balanced. Use a liner to keep both corners crisp and even."]);
+  // Cheeks & jaw
+  if(Math.abs(m.face.h) > 0.008 || Math.abs(m.face.v) > small){
+    const wide = side(m.face.h), narrow = other(m.face.h);
+    t.push(["Cheeks & jaw", `Your ${wide} side of the face reads slightly fuller. Contour under the ${wide} cheekbone and along the ${wide} jawline, and put blush and highlighter a touch higher and further out on the ${narrow} cheekbone to add presence there.`]);
+  } else t.push(["Cheeks & jaw","Your face shape is very even. Use blush and highlight identically on both sides."]);
+  return t;
+}
+</script>
+</body>
+</html>
